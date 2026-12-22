@@ -911,10 +911,10 @@ def make_pdf(d):
         if has_hindi(s):
             hdraw(c, X(x), Y(y), s, f, sz, rgb, al); return
         c.setFillColorRGB(*rgb); c.setFont(f, sz)
-        {"l": c.drawString, "c": c.drawCentredString, "r": c.drawRightString}[al](X(x), Y(y), s)
+        _ = {"l": c.drawString, "c": c.drawCentredString, "r": c.drawRightString}[al](X(x), Y(y), s)
     def L(x1, y1, x2, y2, w=0.8, dash=None, rgb=LINE):
         c.setStrokeColorRGB(*rgb); c.setLineWidth(w)
-        c.setDash(*dash) if dash else c.setDash()
+        _ = c.setDash(*dash) if dash else c.setDash()
         c.line(X(x1), Y(y1), X(x2), Y(y2)); c.setDash()
     def R(x1, y1, x2, y2, w=0.8, rgb=LINE, fill=None, rad=0):
         c.setStrokeColorRGB(*rgb); c.setLineWidth(w)
@@ -1678,10 +1678,10 @@ def make_bill_pdf(d, b):
         if has_hindi(s):
             hdraw(c, X(x), Y(y), s, f, sz, rgb, al); return
         c.setFillColorRGB(*rgb); c.setFont(f, sz)
-        {"l": c.drawString, "c": c.drawCentredString, "r": c.drawRightString}[al](X(x), Y(y), s)
+        _ = {"l": c.drawString, "c": c.drawCentredString, "r": c.drawRightString}[al](X(x), Y(y), s)
     def L(x1, y1, x2, y2, w=0.9, dash=None):
         c.setStrokeColorRGB(*BLUE); c.setLineWidth(w)
-        c.setDash(*dash) if dash else c.setDash()
+        _ = c.setDash(*dash) if dash else c.setDash()
         c.line(X(x1), Y(y1), X(x2), Y(y2)); c.setDash()
     def dots(x1, x2, y):
         L(x1, y, x2, y, 0.6, [0.6, 2.2])
@@ -2207,7 +2207,7 @@ def bill_page():
             st.caption("PDF ya Print ke liye upar ka button dabayein - bill pehle save hoga, phir PDF/Print.")
     if "bmsg" in ss:
         kind, txt = ss.pop("bmsg")
-        getattr(st, kind)(txt)
+        _ = getattr(st, kind)(txt)
     with st.expander("👁️ Bill ka preview"):
         try:
             st.image(pdf_to_png(pdf), use_container_width=True)
@@ -2385,7 +2385,7 @@ def register_page():
         a.text_input("Truck Number", key="rg_truck")
         st.form_submit_button("➕ Register mein jodein", type="primary", use_container_width=True, on_click=_reg_add_cb)
     if "rgmsg" in ss:
-        kind, txt = ss.pop("rgmsg"); getattr(st, kind)(txt)
+        kind, txt = ss.pop("rgmsg"); _ = getattr(st, kind)(txt)
 
     rows_all = reg_rows(st.checkbox("Software mein bani LR bhi register mein dikhayein", value=True, key="rg_inc"))
     dates = []
@@ -2933,7 +2933,7 @@ if page == "Naya LR":
     st.button("🤖 Form bharein", type="primary", use_container_width=True, on_click=do_fill)
     if "msg" in st.session_state:
         kind, txt = st.session_state.pop("msg")
-        getattr(st, kind)(txt)
+        _ = getattr(st, kind)(txt)
 
     st.subheader("LR Form")
     plist = parties()
@@ -3072,7 +3072,7 @@ if page == "Naya LR":
         st.caption("WhatsApp par apne aap bhejne ke liye secrets mein WA_TOKEN aur WA_PHONE_ID daalein.")
     if "msg2" in st.session_state:
         kind, txt = st.session_state.pop("msg2")
-        getattr(st, kind)(txt)
+        _ = getattr(st, kind)(txt)
     if BILL_ON:
         st.button("🧾 Is LR ka Bill banayein", use_container_width=True, on_click=bill_from_form_cb, args=(d,))
     st.button("➕ Naya LR (form saaf)", use_container_width=True, on_click=reset_form)
