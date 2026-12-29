@@ -3236,7 +3236,474 @@ def backup_page():
             except Exception as e:
                 st.error(f"Restore nahi ho paya: {e}")
 
-MENU = ["Naya LR", "Saved LR", "🧾 Bill", "🗂️ Saved Bills", "📇 Party List", "📒 LR Register", "📊 Reports", "Company Details", "💾 Backup", "🔐 Password"]
+# ---------- 💰 OUTSTANDING: bilty-wise / party-wise baaki, party ledger, payment entry + report ----------
+PAY_PRE = "__PAY__"   # har payment ki apni alag row (do log ek saath entry karein to bhi koi entry na mite)
+PAY_MODES = ["Cash", "Bank / NEFT / RTGS", "UPI", "Cheque", "Other"]
+
+def pay_all():
+    """Saari payment / purana baaki entries, date ke hisaab se."""
+    sb = _sb(); raw = []
+    if sb:
+        import requests
+        off = 0
+        while True:
+            r = requests.get(sb[0] + "/rest/v1/" + SB_TABLE + f"?select=lr_no,data&lr_no=like.{PAY_PRE}*&order=lr_no.asc&limit=1000&offset={off}",
+                             headers=sb[1], timeout=20)
+            _chk(r)
+            part = r.json(); raw += [(x["lr_no"], x["data"]) for x in part]; off += len(part)
+            if len(part) < 1000:
+                break
+    else:
+        with db() as c:
+            raw = list(c.execute("select k, v from settings where substr(k,1,?)=?", (len(PAY_PRE), PAY_PRE)))
+    out = []
+    for k, v in raw:
+        if not str(k).startswith(PAY_PRE):
+            continue
+        try:
+            p = json.loads(v)
+        except Exception:
+            continue
+        p["id"] = k; out.append(p)
+    return sorted(out, key=lambda p: (str(p.get("date", "")), p["id"]))
+
+def pay_save(p):
+    key = p.get("id") or PAY_PRE + dt.datetime.now().strftime("%Y%m%d%H%M%S%f") + _secrets.token_hex(2)
+    kv_set(key, json.dumps({k: v for k, v in p.items() if k != "id"}, ensure_ascii=False))
+
+def pay_delete(key):
+    if not str(key).startswith(PAY_PRE):
+        raise ValueError("Galat entry")
+    sb = _sb()
+    if sb:
+        import requests
+        _chk(requests.delete(sb[0] + "/rest/v1/" + SB_TABLE + f"?lr_no=eq.{key}", headers=sb[1], timeout=20))
+        return
+    with db() as c:
+        c.execute("delete from settings where k=?", (key,))
+
+def _isod(x):
+    try:
+        return dt.date.fromisoformat(str(x)[:10])
+    except ValueError:
+        return None
+
+def os_entries(rows, pays):
+    """Har bilty ki ek entry: party, rakam, mila, baaki.
+    Bill bana ho to bill ki party + bill ki rakam (halting ke saath); bill na bana ho to To Pay = consignee, baaki = consignor."""
+    ent, skipped, billed = [], [], set()
+    byno = {_norm_no(r["lr_no"]): r for r in rows}
+    for r in rows:
+        b = r.get("bill") or {}
+        if not b.get("inv_no"):
+            continue
+        lines = [x for x in (b.get("rows") or []) if str(x.get("lr_no", "") or "").strip() or brow_total(x)]
+        mine, bd = [], _isod(b.get("inv_date"))
+        for x in lines:
+            no = str(x.get("lr_no", "") or "").strip()
+            if no:
+                billed.add(_norm_no(no))
+            src = byno.get(_norm_no(no), {})
+            mine.append({"party": str(b.get("buyer") or "").strip(), "lr": no, "bill": str(b["inv_no"]),
+                         "lr_date": _isod(x.get("lr_date")) or _isod(src.get("date")), "date": bd or _isod(x.get("lr_date")) or _isod(r.get("date")),
+                         "route": " - ".join(v for v in (src.get("frm", ""), src.get("to", "")) if v), "truck": src.get("truck", ""),
+                         "amount": round(brow_total(x), 2), "got0": 0.0, "paid": 0.0, "why": "Bill par mila", "_adv": num(src.get("advance"))})
+        got = num(b.get("amt_recd"))
+        if got:            # bill ki Amt. Recd. - pehli bilty se bharte jao; zyada ho to aakhri par
+            for i, e in enumerate(mine):
+                g = got if i == len(mine) - 1 else min(got, e["amount"])
+                e["got0"] = round(g, 2); got -= g
+        else:              # Amt. Recd. khaali ho to LR ka advance
+            for e in mine:
+                if e["_adv"]:
+                    e["got0"], e["why"] = e["_adv"], "LR ka advance"
+        ent += mine
+    for r in rows:
+        if _norm_no(r["lr_no"]) in billed or (r.get("bill") or {}).get("inv_no"):
+            continue
+        ft = str(r.get("ftype", "")).strip().lower(); amt = round(lr_total(r), 2)
+        if not amt:
+            skipped.append(r); continue
+        paid = ft == "paid"
+        ent.append({"party": str(r.get("consignee" if ft == "to pay" else "consignor") or "").strip(), "lr": str(r["lr_no"]), "bill": "",
+                    "lr_date": _isod(r.get("date")), "date": _isod(r.get("date")),
+                    "route": " - ".join(v for v in (r.get("frm", ""), r.get("to", "")) if v), "truck": r.get("truck", ""),
+                    "amount": amt, "got0": amt if paid else num(r.get("advance")), "paid": 0.0,
+                    "why": "Paid LR" if paid else "LR ka advance"})
+    for p in pays:
+        if p.get("type") == "opening":
+            ent.append({"party": str(p.get("party") or "").strip(), "lr": "Purana baaki", "bill": "", "lr_date": _isod(p.get("date")), "date": _isod(p.get("date")),
+                        "route": str(p.get("note") or ""), "truck": "", "amount": round(num(p.get("amount")), 2), "got0": 0.0, "paid": 0.0, "why": ""})
+    for e in ent:
+        e["pk"] = _pnorm(e["party"]); e["date"] = e["date"] or dt.date.today()
+    ent.sort(key=lambda e: (e["date"], e["lr_date"] or e["date"], e["lr"]))
+    # payment lagao: pehle chuni hui bilty par, phir usi party ki sabse purani baaki bilty par
+    byp = {}
+    for e in ent:
+        byp.setdefault(e["pk"], []).append(e)
+    extra = {}
+    for es_k, es in byp.items():      # bill/LR par baaki se zyada mila ho
+        x = sum(max(e["got0"] - e["amount"], 0) for e in es)
+        if x > 0.004:
+            extra[es_k] = x
+    rest = []
+    due = lambda e: max(e["amount"] - e["got0"] - e["paid"], 0)
+    def put(e, left):
+        g = min(left, due(e)); e["paid"] = round(e["paid"] + g, 2); return round(left - g, 2)
+    for p in pays:
+        if p.get("type") == "opening":
+            continue
+        k = _pnorm(p.get("party")); left = round(num(p.get("amount")) + num(p.get("tds")), 2)
+        for no in p.get("against") or []:
+            for e in byp.get(k, []):
+                if _norm_no(e["lr"]) == _norm_no(no) and left > 0:
+                    left = put(e, left)
+        rest.append((k, left))
+    for k, left in rest + list(extra.items()):
+        for e in byp.get(k, []):
+            if left <= 0:
+                break
+            left = put(e, left)
+    return ent, skipped
+
+def os_party_sum(ent, pays, today):
+    """Party-wise jod. Net baaki = kul rakam - kul mila (ledger ke barabar)."""
+    out = {}
+    def g(name):
+        return out.setdefault(_pnorm(name), {"party": re.sub(r"\s+", " ", str(name)).strip() or "(naam nahi)", "n": 0, "amount": 0.0, "got": 0.0,
+                                             "due": 0.0, "age": [0.0] * 4, "last": None})
+    for e in ent:
+        x = g(e["party"]); x["amount"] += e["amount"]; x["got"] += e["got0"]
+        d = max(e["amount"] - e["got0"] - e["paid"], 0)
+        if d > 0.004:
+            x["n"] += 1; x["due"] += d
+            dd = (today - e["date"]).days
+            x["age"][0 if dd <= 30 else 1 if dd <= 60 else 2 if dd <= 90 else 3] += d
+    for p in pays:
+        if p.get("type") != "opening":
+            x = g(p.get("party")); x["got"] += num(p.get("amount")) + num(p.get("tds"))
+            x["last"] = max(filter(None, (x["last"], _isod(p.get("date")))), default=None)
+    for x in out.values():
+        x["net"] = round(x["amount"] - x["got"], 2)
+        x["extra"] = round(max(x["due"] - x["net"], 0), 2)     # party ka extra jama (advance)
+    return out
+
+def os_ledger(ent, pays, pk, d_from=None, d_to=None):
+    """Ek party ka khata: [date, vivran, debit, credit, balance] + opening."""
+    L = []
+    for e in ent:
+        if e["pk"] != pk:
+            continue
+        if e["lr"] == "Purana baaki":
+            t = "Purana baaki" + (f" - {e['route']}" if e["route"] else "")
+        else:
+            t = " | ".join(v for v in (f"Bill {e['bill']}" if e["bill"] else "", f"Bilty {e['lr']}" if e["lr"] else "", e["route"], e["truck"]) if v)
+        L.append((e["date"], 0, t, e["amount"], 0.0))
+        if e["got0"]:
+            L.append((e["date"], 1, f"{e['why']} ({'Bilty ' + e['lr'] if e['lr'] else 'Bill ' + e['bill']})", 0.0, e["got0"]))
+    for p in pays:
+        if p.get("type") == "opening" or _pnorm(p.get("party")) != pk:
+            continue
+        d = _isod(p.get("date")) or dt.date.today()
+        ref = " | ".join(v for v in ("Payment - " + str(p.get("mode") or ""), str(p.get("ref") or ""),
+                                      ("Bilty " + ", ".join(p["against"])) if p.get("against") else "", str(p.get("note") or "")) if v)
+        if num(p.get("amount")):
+            L.append((d, 2, ref, 0.0, num(p.get("amount"))))
+        if num(p.get("tds")):
+            L.append((d, 3, "TDS / katauti", 0.0, num(p.get("tds"))))
+    L.sort(key=lambda x: (x[0], x[1]))
+    opening = sum(x[3] - x[4] for x in L if d_from and x[0] < d_from)
+    bal, out = opening, []
+    for d, _k, t, dr, cr in L:
+        if (d_from and d < d_from) or (d_to and d > d_to):
+            continue
+        bal += dr - cr; out.append((d, t, dr, cr, round(bal, 2)))
+    return round(opening, 2), out
+
+def tbl_pdf(title, sub, heads, widths, rows, total=None, land=False, foot=""):
+    """Saaf A4 report: heads = [(naam, 'l'/'r'/'c')], rakam wale number apne aap 1,23,456.00 mein."""
+    W0, H0 = landscape(A4) if land else A4
+    M = 28; k = (W0 - 2 * M) / sum(widths); ws = [w * k for w in widths]; fs = 8.5
+    BL = (0.10, 0.12, 0.55); INK_ = (0.12, 0.12, 0.15)
+    buf = io.BytesIO()
+    fmt = lambda v: inr(v) if isinstance(v, float) else v.strftime("%d-%m-%Y") if isinstance(v, dt.date) else str("" if v is None else v)
+    def T(c, x, y, s, sz, f="Helvetica", rgb=INK_, al="l"):
+        if has_hindi(s):
+            hdraw(c, x, y, s, f, sz, rgb, al); return
+        c.setFillColorRGB(*rgb); c.setFont(f, sz)
+        _ = {"l": c.drawString, "c": c.drawCentredString, "r": c.drawRightString}[al](x, y, s)
+    def wrap(s, f, w):
+        out = []
+        for ln in hsplit(s, f, fs, w) or [""]:
+            while hwidth(ln, f, fs) > w and len(ln) > 1:      # bahut lamba ek hi shabd
+                n = len(ln)
+                while n > 1 and hwidth(ln[:n], f, fs) > w:
+                    n -= 1
+                out.append(ln[:n]); ln = ln[n:]
+            out.append(ln)
+        return out
+    def draw(c, pages):
+        pg = 0
+        def top():
+            nonlocal pg
+            pg += 1; y = H0 - 36
+            T(c, W0 / 2, y, cfg("COMPANY_NAME").upper(), 15, "Times-Bold", BL, "c"); y -= 13
+            T(c, W0 / 2, y, cfg("COMPANY_ADDRESS").replace("\n", ", "), 8, al="c"); y -= 11
+            T(c, W0 / 2, y, "   ".join(v for v in (f"Mob. {cfg('MOBILES')}" if cfg("MOBILES") else "", f"GSTIN: {cfg('GSTIN')}" if cfg("GSTIN") else "") if v), 8, al="c"); y -= 20
+            T(c, W0 / 2, y, title, 12.5, "Helvetica-Bold", al="c"); y -= 14
+            for s in sub:
+                T(c, W0 / 2, y, s, 9, al="c"); y -= 12
+            y -= 2; h = 18
+            c.setFillColorRGB(*BL); c.rect(M, y - h, W0 - 2 * M, h, stroke=0, fill=1); x = M
+            for (hd, al), w in zip(heads, ws):
+                T(c, x + 4 if al == "l" else x + w - 4 if al == "r" else x + w / 2, y - 12, hd, 8.5, "Helvetica-Bold", (1, 1, 1), al); x += w
+            T(c, M, 18, "Date: " + dt.date.today().strftime("%d-%m-%Y"), 7.5)
+            T(c, W0 - M, 18, f"Page {pg}" + (f" / {pages}" if pages else ""), 7.5, al="r")
+            return y - h
+        y = top()
+        for i, r in enumerate(list(rows) + ([total] if total else [])):
+            tot = total is not None and i == len(rows); f = "Helvetica-Bold" if tot else "Helvetica"
+            cells = [wrap(fmt(v), f, w - 8) for v, w in zip(r, ws)]
+            h = max(len(z) for z in cells) * 10.5 + 5
+            if y - h < 34:
+                c.showPage(); y = top()
+            if tot or i % 2:
+                c.setFillColorRGB(*((0.88, 0.90, 0.98) if tot else (0.965, 0.97, 0.985))); c.rect(M, y - h, W0 - 2 * M, h, stroke=0, fill=1)
+            x = M
+            for z, (_h, al), w in zip(cells, heads, ws):
+                for j, ln in enumerate(z):
+                    T(c, x + 4 if al == "l" else x + w - 4 if al == "r" else x + w / 2, y - 10.5 - j * 10.5, ln, fs, f, al=al)
+                x += w
+            c.setStrokeColorRGB(0.75, 0.77, 0.85); c.setLineWidth(0.4); c.line(M, y - h, W0 - M, y - h); y -= h
+        if foot:
+            if y < 62:
+                c.showPage(); y = top()
+            T(c, W0 - M - 4, y - 20, foot, 11, "Helvetica-Bold", BL, "r")
+        c.showPage(); c.save(); return pg
+    n = draw(canvas.Canvas(io.BytesIO(), pagesize=(W0, H0)), 0)
+    c = canvas.Canvas(buf, pagesize=(W0, H0)); c.setTitle(title); draw(c, n)
+    return buf.getvalue()
+
+def tbl_xlsx(title, sub, heads, widths, rows, sumcols=(), ledger=False):
+    """Wahi report Excel mein (Total / balance formula se)."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
+    from openpyxl.utils import get_column_letter as CL
+    wb = Workbook(); ws = wb.active; ws.title = "Report"; n = len(heads)
+    s = Side(style="thin", color="9E9E9E"); box = Border(left=s, right=s, top=s, bottom=s)
+    for i, (t, sz) in enumerate([(cfg("COMPANY_NAME").upper(), 15), (title, 12)] + [(x, 10) for x in sub], 1):
+        ws.merge_cells(start_row=i, start_column=1, end_row=i, end_column=n)
+        c = ws.cell(i, 1, t); c.font = Font(name="Arial", size=sz, bold=i < 3); c.alignment = Alignment(horizontal="center")
+    hr = 4 + len(sub); tot_w = sum(widths); scale = max(1.0, 105 / tot_w)
+    for j, ((h, _a), w) in enumerate(zip(heads, widths), 1):
+        c = ws.cell(hr, j, h); c.font = Font(name="Arial", size=10, bold=True, color="FFFFFF"); c.fill = PatternFill("solid", fgColor="1A1F8C")
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True); c.border = box
+        ws.column_dimensions[CL(j)].width = max(w * scale, 7)
+    for i, r in enumerate(rows, hr + 1):
+        for j, v in enumerate(r, 1):
+            c = ws.cell(i, j); c.border = box; c.font = Font(name="Arial", size=10)
+            if ledger and j == n and i > hr + 1:
+                c.value = f"={CL(n)}{i-1}+{CL(n-2)}{i}-{CL(n-1)}{i}"
+            else:
+                c.value = v
+                if isinstance(v, str):
+                    c.data_type = "s"        # "=" se shuru naam formula na bane
+            if isinstance(v, float):
+                c.number_format = "#,##,##0.00"
+            elif isinstance(v, dt.date):
+                c.number_format = "dd-mm-yyyy"
+            c.alignment = Alignment(vertical="center", wrap_text=True, horizontal={"l": "left", "r": "right", "c": "center"}[heads[j - 1][1]])
+    if rows and sumcols:
+        t = hr + len(rows) + 1
+        for j in range(1, n + 1):
+            c = ws.cell(t, j, "TOTAL" if j == 1 else f"=SUM({CL(j)}{hr+1}:{CL(j)}{t-1})" if j - 1 in sumcols else None)
+            c.font = Font(name="Arial", size=10, bold=True); c.fill = PatternFill("solid", fgColor="E1E5FA"); c.border = box
+            if j - 1 in sumcols:
+                c.number_format = "#,##,##0.00" if isinstance(rows[0][j - 1], float) else "0"
+    ws.freeze_panes = f"A{hr+1}"; ws.print_title_rows = f"{hr}:{hr}"; ws.page_setup.paperSize = 9; ws.page_setup.fitToHeight = 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.orientation = "landscape" if n > 6 else "portrait"
+    buf = io.BytesIO(); wb.save(buf); return buf.getvalue()
+
+def _os_out(name, key, title, sub, heads, widths, rows, sumcols, land=False, total=None, foot="", ledger=False):
+    """PDF / Print / Excel ke teen button."""
+    fn = re.sub(r'[\\/:*?"<>|]+', " ", name).strip() + "_" + dt.date.today().strftime("%d-%m-%Y")
+    try:
+        pdf = tbl_pdf(title, sub, heads, widths, rows, total, land, foot)
+        a, b_, c = st.columns(3)
+        a.download_button("📄 PDF download", pdf, fn + ".pdf", "application/pdf", use_container_width=True, type="primary", key=key + "_pdf")
+        with b_:
+            print_button(pdf, "🖨️ Print", key + "_pr")
+        c.download_button("📥 Excel download", tbl_xlsx(title, sub, heads, widths, rows, sumcols, ledger), fn + ".xlsx",
+                          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, key=key + "_xl")
+    except Exception as e:
+        st.error(f"Report file nahi bani: {e}")
+
+def _os_table(heads, rows):
+    st.dataframe(pd.DataFrame([[inr(v) if isinstance(v, float) else v.strftime("%d-%m-%Y") if isinstance(v, dt.date) else "" if v is None else str(v) for v in r]
+                               for r in rows], columns=[h for h, _a in heads]), hide_index=True, use_container_width=True)
+
+def _pay_save_cb():
+    ss = st.session_state; opening = ss.get("py_type") == "Purana baaki jodein"
+    party = str(ss.get("py_party") or "").strip(); amt, tds = num(ss.get("py_amt")), 0 if opening else num(ss.get("py_tds"))
+    if not party:
+        ss["pymsg"] = ("error", "Party chunein."); return
+    if amt < 0 or tds < 0 or amt + tds <= 0:
+        ss["pymsg"] = ("error", "Rakam bharein."); return
+    p = {"type": "opening" if opening else "payment", "party": party, "date": str(ss.get("py_date") or dt.date.today()), "amount": f"{amt:.2f}",
+         "note": str(ss.get("py_note") or "").strip()}
+    if not opening:
+        p.update(tds=f"{tds:.2f}" if tds else "", mode=ss.get("py_mode") or "Cash", ref=str(ss.get("py_ref") or "").strip(), against=list(ss.get("py_ag") or []))
+    try:
+        pay_save(p)
+    except Exception as e:
+        ss["pymsg"] = ("error", f"Save nahi hua: {e}"); return
+    for k in ("py_amt", "py_tds", "py_ref", "py_note"):
+        ss[k] = ""
+    ss["py_ag"] = []
+    ss["pymsg"] = ("success", f"{party}: Rs {inr(amt)}" + (f" + TDS/katauti Rs {inr(tds)}" if tds else "") + (" purana baaki jud gaya." if opening else " payment save ho gayi."))
+
+def _pay_del_cb(key):
+    ss = st.session_state
+    try:
+        pay_delete(key); ss["pymsg"] = ("success", "Entry hata di gayi.")
+    except Exception as e:
+        ss["pymsg"] = ("error", f"Entry nahi hati: {e}")
+
+def _os_dates(key, first):
+    a, b_ = st.columns(2)
+    d1 = a.date_input("Kab se", value=first, format="DD-MM-YYYY", key=key + "_a")
+    d2 = b_.date_input("Kab tak", value=dt.date.today(), format="DD-MM-YYYY", key=key + "_b")
+    if d2 < d1:
+        st.error("'Kab tak' ki date 'Kab se' ke baad honi chahiye."); return None
+    return d1, d2
+
+def outstanding_page():
+    ss = st.session_state; today = dt.date.today()
+    st.subheader("💰 Outstanding / Payment")
+    try:
+        rows, pays = lr_all(), pay_all()
+    except Exception as e:
+        st.error(f"Data nahi mila: {e}"); return
+    ent, skipped = os_entries(rows, pays); summ = os_party_sum(ent, pays, today)
+    view = st.radio("Kya dekhna hai?", ["➕ Payment entry", "👥 Party-wise baaki", "🚚 Bilty-wise baaki", "📒 Party ledger", "🧾 Payment report"], horizontal=True, key="os_view")
+    k1, k2, k3 = st.columns(3)
+    k1.metric("Party se lena hai", f"₹ {inr(sum(x['net'] for x in summ.values() if x['net'] > 0))}")
+    k2.metric("Baaki bilty", sum(x["n"] for x in summ.values()))
+    k3.metric("Party ka extra jama", f"₹ {inr(-sum(x['net'] for x in summ.values() if x['net'] < 0))}")
+    if skipped:
+        st.warning(f"{len(skipped)} LR mein freight nahi bhara, isliye wo outstanding mein nahi hain: " + ", ".join(str(r["lr_no"]) for r in skipped[:15]) + (" ..." if len(skipped) > 15 else ""))
+    names = {k: x["party"] for k, x in summ.items() if k}
+    DUE = lambda e: round(max(e["amount"] - e["got0"] - e["paid"], 0), 2)
+
+    if view == "➕ Payment entry":
+        m = ss.pop("pymsg", None)
+        if m:
+            _ = getattr(st, m[0])(m[1])
+        st.radio("Entry", ["Payment mili", "Purana baaki jodein"], key="py_type", horizontal=True,
+                 help="Purana baaki = software shuru hone se pehle ka hisaab, jo party se lena baaki hai.")
+        opening = ss["py_type"] == "Purana baaki jodein"
+        allp = dict(names)
+        for n in party_names():
+            allp.setdefault(_pnorm(n), n)
+        st.selectbox("Party", sorted(allp.values(), key=str.upper), index=None, key="py_party", placeholder="Party chunein ya naam likhein", accept_new_options=True)
+        pk = _pnorm(ss.get("py_party")); x = summ.get(pk)
+        if x:
+            st.info(f"{x['party']}: " + (f"Rs {inr(x['net'])} lena baaki hai" if x["net"] > 0 else f"Rs {inr(-x['net'])} extra jama hai" if x["net"] < 0 else "hisaab barabar hai") + f"  |  {x['n']} bilty baaki")
+        c1, c2, c3 = st.columns(3)
+        c1.date_input("Date", value=today, format="DD-MM-YYYY", key="py_date")
+        c2.text_input("Purana baaki (Rs)" if opening else "Kitna mila (Rs)", key="py_amt")
+        if not opening:
+            c3.text_input("TDS / katauti (Rs)", key="py_tds", help="Party ne TDS ya koi katauti kaati ho to. Ye bhi baaki mein se ghategi.")
+            c1, c2 = st.columns(2)
+            c1.selectbox("Kaise mila", PAY_MODES, key="py_mode"); c2.text_input("Cheque / UTR number", key="py_ref")
+            due = {}
+            for e in ent:
+                if e["pk"] == pk and pk and DUE(e) and e["lr"]:
+                    due[e["lr"]] = due.get(e["lr"], 0) + DUE(e)
+            ss["py_ag"] = [v for v in ss.get("py_ag", []) if v in due]
+            st.multiselect("Kis bilty ki payment? (khaali chhodein to sabse purani bilty se apne aap katega)", list(due), key="py_ag",
+                           format_func=lambda n: f"{n} - Rs {inr(due.get(n, 0))} baaki")
+        st.text_input("Note", key="py_note")
+        st.button("💾 Save karein", type="primary", use_container_width=True, on_click=_pay_save_cb)
+        if pays:
+            st.divider(); st.markdown("**Entry hatayein (galat ho gayi ho to)**")
+            lab = lambda p: f"{fmt_d(p.get('date'))} | {p.get('party')} | Rs {inr(num(p.get('amount')) + num(p.get('tds')))} | " + ("Purana baaki" if p.get("type") == "opening" else str(p.get("mode", "")))
+            byid = {p["id"]: p for p in pays}
+            sel = st.selectbox("Entry", list(byid)[::-1], index=None, key="py_del", format_func=lambda i: lab(byid[i]) if i in byid else "", placeholder="Entry chunein")
+            if sel:
+                ok = st.checkbox("Haan, ye entry hatani hai", key="py_delok_" + sel)
+                st.button("🗑️ Entry hatayein", disabled=not ok, on_click=_pay_del_cb, args=(sel,))
+        return
+
+    asof = "Aaj tak: " + today.strftime("%d-%m-%Y")
+    if view == "👥 Party-wise baaki":
+        q = st.text_input("🔍 Party dhoondhein", key="os_q1").strip().lower()
+        allx = st.checkbox("Jinka hisaab barabar hai wo bhi dikhayein", key="os_all")
+        L = sorted([x for x in summ.values() if (allx or abs(x["net"]) > 0.004) and q in x["party"].lower()], key=lambda x: -x["net"])
+        if not L:
+            st.info("Koi baaki nahi."); return
+        heads = [("Party", "l"), ("Bilty", "c"), ("Kul rakam", "r"), ("Mila", "r"), ("Baaki", "r"), ("0-30 din", "r"), ("31-60 din", "r"), ("61-90 din", "r"), ("90+ din", "r"), ("Extra jama", "r")]
+        data = [[x["party"], x["n"], float(x["amount"]), float(x["got"]), float(x["net"])] + [float(a) for a in x["age"]] + [float(x["extra"])] for x in L]
+        total = ["TOTAL", sum(x["n"] for x in L)] + [float(sum(r[j] for r in data)) for j in range(2, 10)]
+        _os_table(heads, data + [total])
+        st.caption("Baaki = Kul rakam - Mila. Din bill ki date se ginte hain (bill na bana ho to bilty ki date se). Minus baaki = party ka paisa extra jama hai.")
+        _os_out("Party_Outstanding", "os1", "PARTY-WISE OUTSTANDING", [asof], heads, [30, 7, 15, 15, 15, 14, 14, 14, 14, 13], data, range(1, 10), True, total)
+    elif view == "🚚 Bilty-wise baaki":
+        c1, c2 = st.columns(2)
+        pf = c1.selectbox("Party", [""] + sorted(names, key=lambda k: names[k].upper()), key="os_p2", format_func=lambda k: names.get(k, "Sabhi party"))
+        q = c2.text_input("🔍 Bilty / Bill / Truck", key="os_q2").strip().lower()
+        L = [e for e in ent if DUE(e) > 0.004 and (not pf or e["pk"] == pf) and q in f"{e['lr']} {e['bill']} {e['truck']} {e['party']}".lower()]
+        if not L:
+            st.info("Koi bilty baaki nahi."); return
+        heads = [("Bilty No", "l"), ("Bilty date", "c"), ("Bill No", "l"), ("Party", "l"), ("Kahan se - kahan", "l"), ("Truck", "l"), ("Rakam", "r"), ("Mila", "r"), ("Baaki", "r"), ("Din", "c")]
+        data = [[e["lr"], e["lr_date"], e["bill"], e["party"], e["route"], e["truck"], float(e["amount"]), float(e["amount"] - DUE(e)), float(DUE(e)), (today - e["date"]).days] for e in L]
+        total = ["TOTAL", "", "", f"{len(L)} bilty", "", ""] + [float(sum(r[j] for r in data)) for j in (6, 7, 8)] + [""]
+        _os_table(heads, data + [total])
+        adv = round(sum(x["extra"] for k, x in summ.items() if not pf or k == pf), 2)
+        if adv and not q:
+            st.caption(f"Party ka extra jama Rs {inr(adv)} alag hai, wo is list mein nahi ghata.")
+        _os_out("Bilty_Outstanding" + ("_" + names[pf] if pf else ""), "os2", "BILTY-WISE OUTSTANDING", [names[pf] if pf else "Sabhi party", asof], heads,
+                [12, 11, 9, 26, 24, 14, 13, 13, 13, 6], data, (6, 7, 8), True, total)
+    elif view == "📒 Party ledger":
+        pk = st.selectbox("Party", sorted(names, key=lambda k: names[k].upper()), index=None, key="os_p3", format_func=lambda k: names.get(k, ""), placeholder="Party chunein")
+        if not pk:
+            st.info("Ledger dekhne ke liye party chunein."); return
+        fy = dt.date(today.year if today.month >= 4 else today.year - 1, 4, 1)
+        ds = _os_dates("os3", fy)
+        if not ds:
+            return
+        op, L = os_ledger(ent, pays, pk, *ds); end = L[-1][4] if L else op
+        heads = [("Date", "c"), ("Vivran", "l"), ("Rakam (Dr)", "r"), ("Mila (Cr)", "r"), ("Balance", "r")]
+        data = [[ds[0], "Opening balance", 0.0, 0.0, float(op)]] + [[d, t, float(a), float(b_), float(c)] for d, t, a, b_, c in L]
+        total = ["", "TOTAL", float(sum(x[2] for x in L)), float(sum(x[3] for x in L)), float(end)]
+        _os_table(heads, data + [total])
+        foot = f"Lena baaki: Rs {inr(end)}" if end > 0 else f"Party ka extra jama: Rs {inr(-end)}" if end < 0 else "Hisaab barabar"
+        st.markdown(f"**{foot}**")
+        _os_out("Ledger_" + names[pk], "os3", "PARTY LEDGER", [names[pk], f"{ds[0].strftime('%d-%m-%Y')} se {ds[1].strftime('%d-%m-%Y')}"], heads,
+                [12, 46, 15, 15, 16], data, (2, 3), False, total, foot, True)
+    else:
+        ds = _os_dates("os4", today.replace(day=1))
+        if not ds:
+            return
+        pv = [p for p in pays if p.get("type") != "opening" and ds[0] <= (_isod(p.get("date")) or today) <= ds[1]]
+        c1, c2 = st.columns(2)
+        pn = names
+        pf = c1.selectbox("Party", [""] + sorted(pn, key=lambda k: pn[k].upper()), key="os_p4", format_func=lambda k: pn.get(k, "Sabhi party"))
+        md = c2.selectbox("Kaise mila", ["Sabhi"] + PAY_MODES, key="os_m4")
+        pv = [p for p in pv if (not pf or _pnorm(p.get("party")) == pf) and (md == "Sabhi" or p.get("mode") == md)]
+        if not pv:
+            st.info("Is samay mein koi payment entry nahi hai."); return
+        heads = [("Date", "c"), ("Party", "l"), ("Kaise mila", "l"), ("Cheque / UTR", "l"), ("Bilty", "l"), ("Note", "l"), ("Mila", "r"), ("TDS / katauti", "r"), ("Kul", "r")]
+        data = [[_isod(p.get("date")), p.get("party"), p.get("mode", ""), p.get("ref", ""), ", ".join(p.get("against") or []) or "Purani se", p.get("note", ""),
+                 float(num(p.get("amount"))), float(num(p.get("tds"))), float(num(p.get("amount")) + num(p.get("tds")))] for p in pv]
+        total = ["", f"TOTAL ({len(pv)} payment)", "", "", "", ""] + [float(sum(r[j] for r in data)) for j in (6, 7, 8)]
+        _os_table(heads, data + [total])
+        st.caption("Isme 'Payment entry' se daali hui payment aati hain. Bill ki Amt. Recd. aur LR ka advance Party ledger mein dikhte hain.")
+        _os_out("Payment_Report", "os4", "PARTY PAYMENT REPORT", [pn.get(pf, "Sabhi party"), f"{ds[0].strftime('%d-%m-%Y')} se {ds[1].strftime('%d-%m-%Y')}"], heads,
+                [11, 26, 15, 15, 16, 16, 14, 12, 14], data, (6, 7, 8), True, total)
+
+MENU = ["Naya LR", "Saved LR", "🧾 Bill", "🗂️ Saved Bills", "📇 Party List", "📒 LR Register", "💰 Outstanding", "📊 Reports", "Company Details", "💾 Backup", "🔐 Password"]
 if not BILL_ON:
     MENU = [m for m in MENU if m not in ("🧾 Bill", "🗂️ Saved Bills")]
 if st.session_state.get("page") not in MENU:
@@ -3287,6 +3754,9 @@ if page == "🗂️ Saved Bills" and BILL_ON:
 
 if page == "📒 LR Register":
     register_page()
+
+if page == "💰 Outstanding":
+    outstanding_page()
 
 if page == "📊 Reports":
     reports_page()

@@ -106,3 +106,11 @@ BAAKI SAB PEHLE JAISA
 UPDATE KAISE KAREIN
 - Purane folder mein sirf app.py badlein. lr.db (saved LR + company details), .streamlit\secrets.toml,
   logo.png, logo_bill.png, signature.png aur seal.png ko mat chhedein.
+
+OUTSTANDING / PAYMENT (💰 Outstanding page)
+- Payment entry: party, date, kitna mila, TDS/katauti, Cash/UPI/Cheque, UTR. Bilty chunein to usi par lagega,
+  khaali chhodein to sabse purani baaki bilty se katega. Software se pehle ka hisaab "Purana baaki jodein" se daalein.
+- Party-wise baaki (0-30, 31-60, 61-90, 90+ din), Bilty-wise baaki, Party ledger, Payment report: PDF, Print, Excel.
+- Bill bana ho to party aur rakam bill se. Bill na bana ho to To Pay = consignee, TBB = consignor, Paid = mil chuka.
+- Bill mein Amt. Recd. bhara ho to wahi "mila" gina jaata hai, warna LR ka advance.
+- Jo payment Amt. Recd. mein likh di, use Payment entry mein dobara na daalein (do baar kat jaayegi).
